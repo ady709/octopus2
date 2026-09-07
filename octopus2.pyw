@@ -213,7 +213,6 @@ class Controller:
         self.jobs_done = 0
         self.jobs_done_error = 0
         self.lock = Lock()
-        self.state='not_started'
         self.processors = dict()
         self.procesosors_running = dict()
         self.start_time = self.time_in_last_tick = datetime.now()
@@ -318,8 +317,6 @@ class Controller:
 
         self.view.display_job_count(self.initial_q_size)
 
-
-
     def sap_connect(self):
         #scan for open sap connections
         try:
@@ -333,7 +330,6 @@ class Controller:
             sys.exit()
         return
             
-
     def tick_scan_sessions(self):
         '''
         Periodically triggered action that scans for sap sessions
@@ -427,7 +423,6 @@ class Controller:
             self.view.window_close()
             sys.exit()
 
-
     def tick_work(self):
         if self.state == 'finished':
             return
@@ -506,8 +501,6 @@ class Controller:
             self.view.work_done(text)
             self.save_result()
             self.view.work_main_button_toggle('exit')
-
-        
     
     def save_result(self):
         #window texts    
@@ -587,6 +580,8 @@ class Controller:
         return self.connection
     
     def processor_running_togle(self, id):
+        if id >= len(self.processors):
+            return
         if self.procesosors_running[id].is_set():
             self.procesosors_running[id].clear()
             with self.lock:
@@ -677,7 +672,34 @@ class View:
         self.selAllButton.grid(row=1, column=2, sticky='W', padx=5, pady=5)
         #action on close          
         self.root.protocol('WM_DELETE_WINDOW', self.window_close)
-    
+        # keyboard shortuct binding
+        self.root.bind('<KeyPress>', self.chooser_shortcut_handler)
+        self.root.bind('<KeyRelease>', self.shortcut_release)
+        self.keysdown = set()
+
+    def chooser_shortcut_handler(self, event):
+        key = event.keysym
+        if key in self.keysdown:
+            return
+        self.keysdown.add(key)
+        #print(key)
+        if key.isdigit():
+            nr = int(key)-1
+            if nr in range(len(self.session_buttons)):
+                boolvar = list(self.session_buttons.items())[nr][1][1].get()
+                list(self.session_buttons.items())[nr][1][1].set(not boolvar)
+        elif key == 's' and not self.controller_test_mode_start_forced():
+            self.start_button_action(test_mode=False)
+        elif key == 't' and self.controller_test_mode_supported():
+            self.start_button_action(test_mode=True)
+        elif key == 'a':
+            self.selall()
+
+    def shortcut_release(self, event):
+        key = event.keysym
+        if key in self.keysdown:
+            self.keysdown.remove(key)
+
     def start_scan_ticks(self):
         #schedule first tick
         self.scheduled_tick = self.root.after(200, self.tick_scan_sessions_view)
@@ -890,12 +912,28 @@ class View:
         label = tk.Label(proc_frame, textvariable=self.items_minute, font=('',12))
         label.grid(row=2, column=1, sticky='e')
 
+        # shortcuts
+        self.root.bind('<KeyPress>', self.main_shortcut_handler)
+        self.space_action = lambda : None
 
 
         #action on close          
         self.root.protocol('WM_DELETE_WINDOW', self.work_window_close)
         #schedule first tick
         self.scheduled_tick = self.root.after(200, self.tick_work)
+
+    def main_shortcut_handler(self, event):
+        key = event.keysym
+        if key in self.keysdown:
+            return
+        self.keysdown.add(key)
+        if key == 'space':
+            self.space_action()
+        elif key.isdigit():
+            nr = int(key)-1
+            self.controller_processor_running_togle(nr) # the function treats invalid values
+        elif key == 'x':
+            self.work_window_close()
 
     def add_worker_text_fields(self, amount):
         for i in range(amount):
@@ -942,14 +980,17 @@ class View:
             self.mainButton.config(text='Pause')
             self.mainButton.config(background='lawn green')
             self.mainButton.config(command=self.controller_pause)
+            self.space_action = self.controller_pause
         elif button_state == 'resume':
             self.mainButton.config(text='Resume')
             self.mainButton.config(background='tomato2')
             self.mainButton.config(command=self.controller_resume)
+            self.space_action = self.controller_resume
         elif button_state == 'exit':
             self.mainButton.config(text='Exit')
             self.mainButton.config(background='gold2')
             self.mainButton.config(command=self.exit)
+            self.space_action = lambda : None
 
     def tick_work(self):
         self.controller_tick_work()
