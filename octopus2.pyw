@@ -66,13 +66,30 @@ if not 'mandatory_columns' in script_settings: script_settings['grouping'] = Non
 # endregion
 
 # region processor
+class CancelableProxy:
+    """Obálka, která před každým voláním metody zkontroluje cancel_event."""
+    def __init__(self, target, processor):
+        self._target = target
+        self.processor = processor
+
+    def __getattr__(self, name):
+        if not self.processor.own_running.is_set():
+            self.processor.set_state('paused')
+        self.processor.own_running.wait()
+        if not self.processor.own_continue_next.is_set():
+            self.processor.set_state('will_pause')
+        else:
+            self.processor.set_state('running')
+        return getattr(self._target, name)
+
 class Processor(Thread):
-    def __init__(self, sysnr:int, sesnr:int, id:int, own_running:Event, count_job, test_mode, controller):
+    def __init__(self, sysnr:int, sesnr:int, id:int, own_running:Event, own_continue_next:Event, count_job, test_mode, controller):
         super().__init__(target=self.thread_controller, daemon=True)
         self.sysnr = int(sysnr)
         self.sesnr = int(sesnr)
         self.id = id
         self.own_running = own_running
+        self.own_continue_next = own_continue_next
         self.count_job = count_job # controller callback 
         self.test_mode = test_mode # controller callback 
         self.controller = controller
@@ -88,7 +105,7 @@ class Processor(Thread):
         self.reportxl_total = pd.DataFrame()
 
         with self.lock:
-            self.state = 'not_started' # started, paused, dead, stopped, will_pause
+            self.state = 'not_started' # running, paused, dead, stopped, will_pause
         try:
             self.settings = self.input_file['Settings'][['Setting','Value']].fillna('').set_index('Setting').to_dict()['Value']
         except Exception:
@@ -99,18 +116,19 @@ class Processor(Thread):
         self.report_q.put((self.id, text_to_add, color))
 
     def pause(self, message=' Paused! '):
-        with self.lock:
-            self.state = 'paused'
         self.own_running.clear()
         self.text_update('\n'+message, color='red')
-        self.own_running.wait()
-        with self.lock:
-            self.state = 'running'
 
+    def set_state(self, state):
+        with self.lock:
+            self.state = state
+
+    # region thread_controller
     def thread_controller(self): #################################################
         pythoncom.CoInitialize()
         try:
-            self.session = win32com.client.GetObject('SAPGUI').GetScriptingEngine.Children(self.sysnr).Children(self.sesnr)
+            session = win32com.client.GetObject('SAPGUI').GetScriptingEngine.Children(self.sysnr).Children(self.sesnr)
+            self.session = CancelableProxy(session, self)
         except Exception:
             self.text_update(f'{self.sysnr}-{self.sesnr} No connection!')
             with self.lock:
@@ -129,7 +147,7 @@ class Processor(Thread):
             # wait if paused
             with self.lock:
                 self.state = 'paused'
-            self.own_running.wait()
+            self.own_continue_next.wait()
             with self.lock:
                 self.state = 'running'
             
@@ -213,8 +231,10 @@ class Controller:
         self.jobs_done = 0
         self.jobs_done_error = 0
         self.lock = Lock()
-        self.processors = dict()
-        self.procesosors_running = dict()
+        self.processors:dict[Processor] = dict()
+        self.processors_running:dict[Event] = dict()
+        self.processors_continue_next:dict[Event] = dict()
+        
         self.start_time = self.time_in_last_tick = datetime.now()
         self.elapsed_time = timedelta(seconds=0)
         self.initial_q_size = 0
@@ -336,22 +356,18 @@ class Controller:
         '''
         # before main function is started, check for available sap sessions
         if self.state == 'not_started':
-            self.scansapses()
-            self.view.update_session_buttons(self.sap_sessions)
-
-    #session scanner
-    def scansapses(self):
-        if self.connection is None:
-            self.sap_connect()
-        if self.connection is None:
-            self.view.exit()
-            sys.exit()
-        self.sap_sessions = dict()
-        for sysnr,sapsys in enumerate(self.connection.Children):
-            for sesnr,ses in enumerate(sapsys.Children):
-                if ses.busy:
-                    continue
-                self.sap_sessions[f'{str(sysnr)}.{str(sesnr)}'] = ses
+            if self.connection is None:
+                self.sap_connect()
+            if self.connection is None:
+                self.view.exit()
+                sys.exit()
+            self.sap_sessions = dict()
+            for sysnr,sapsys in enumerate(self.connection.Children):
+                for sesnr,ses in enumerate(sapsys.Children):
+                    if ses.busy:
+                        continue
+                    self.sap_sessions[f'{str(sysnr)}.{str(sesnr)}'] = ses
+            return self.sap_sessions
 
     def check_selected_sessions(self, session_keys):
         systems = set()
@@ -398,16 +414,21 @@ class Controller:
         #make processors
         for id, ses in enumerate(session_keys):
             sysnr, sesnr = ses.split('.')
-            self.procesosors_running[id] = Event()
+            self.processors_running[id] = Event()
+            self.processors_continue_next[id] = Event()
             # test mode - start only first worker
             if id == 0:
-                self.procesosors_running[id].set()
+                self.processors_running[id].set()
+                self.processors_continue_next[id].set()
             else:
                 if self.test_mode:
-                    self.procesosors_running[id].clear()
+                    self.processors_running[id].clear()
+                    self.processors_continue_next[id].clear()
                 else:
-                    self.procesosors_running[id].set()
-            self.processors[id] = (Processor(sysnr=sysnr, sesnr=sesnr, id=id, own_running=self.procesosors_running[id],\
+                    self.processors_running[id].set()
+                    self.processors_continue_next[id].set()
+            self.processors[id] = (Processor(sysnr=sysnr, sesnr=sesnr, id=id, own_running=self.processors_running[id],
+                                             own_continue_next = self.processors_continue_next[id],
                                               count_job=self.count_job, test_mode=self.get_test_mode, controller=self))
         self.view.add_worker_text_fields(len(session_keys))
         self.start_time = datetime.now()
@@ -552,17 +573,15 @@ class Controller:
 
     def pause(self):
         for id, p in self.processors.items():
-            with self.lock:
-                if self.processors[id].state == 'running':
-                    self.processors[id].state = 'will_pause'
-                self.procesosors_running[id].clear()
+            self.processors_running[id].clear()
+            self.processors_continue_next[id].clear()
+            self.processors[id].set_state('will_pause')
 
     def resume(self):
         for id, p in self.processors.items():
-            with self.lock:
-                if self.processors[id].state == 'will_pause':
-                    self.processors[id].state = 'running'
-                self.procesosors_running[id].set()
+            self.processors_running[id].set()
+            self.processors_continue_next[id].set()
+            self.processors[id].set_state('running')
 
     def interrupt_work(self):
         self.final_q_size = self.q.qsize()
@@ -582,16 +601,17 @@ class Controller:
     def processor_running_togle(self, id):
         if id >= len(self.processors):
             return
-        if self.procesosors_running[id].is_set():
-            self.procesosors_running[id].clear()
-            with self.lock:
-                if self.processors[id].state == 'running':
-                    self.processors[id].state = 'will_pause'
+        running = self.processors_running[id].is_set()
+        continue_ = self.processors_continue_next[id].is_set()
+
+        if running and not continue_:
+            self.processors_continue_next[id].set()
+        elif not running and not continue_:
+            self.processors_running[id].set()
         else:
-            self.procesosors_running[id].set()
-            with self.lock:
-                if self.processors[id].state == 'will_pause':
-                    self.processors[id].state = 'running'
+            self.processors_running[id].clear()
+            self.processors_continue_next[id].clear()
+            self.processors[id].set_state('will_pause')
             
     def ask_exit(self):
         if self.state == 'finished':
@@ -752,7 +772,7 @@ class View:
     def tick_scan_sessions_view(self):
         if self.controller_get_state() != 'not_started':
             return
-        self.controller_tick_scan_sessions()
+        self.update_session_buttons(self.controller_tick_scan_sessions())
         if self.controller_get_connection() is not None:
             state, message = self.controller_check_selected_sessions([key for key, checkbox in self.session_buttons.items() if checkbox[1].get()])
             self.topLabelText.set(message)
