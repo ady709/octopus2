@@ -62,12 +62,12 @@ if not 'grouping' in script_settings: script_settings['grouping'] = None
 if not 'script_name' in script_settings: script_settings['script_name'] = 'Script'
 if not 'test_mode_supported' in script_settings: script_settings['test_mode_supported'] = False
 if not 'test_mode_start_forced' in script_settings: script_settings['test_mode_start_forced'] = False
-if not 'mandatory_columns' in script_settings: script_settings['grouping'] = None
+if not 'mandatory_columns' in script_settings: script_settings['mandatory_columns'] = None
 # endregion
 
 # region processor
 class CancelableProxy:
-    """Obálka, která před každým voláním metody zkontroluje cancel_event."""
+    """pauseable session"""
     def __init__(self, target, processor):
         self._target = target
         self.processor = processor
@@ -488,7 +488,7 @@ class Controller:
             # dead processors not counted
             if self.test_mode and proc_state == 'running':
                 proc_state = 'will_pause'
-            view.continue_button_update(id, proc_state)
+            self.view.continue_button_update(id, proc_state)
         
         if stopped_processors == live_processors or live_processors == 0:
             self.state = 'stopped'
